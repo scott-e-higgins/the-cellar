@@ -3,7 +3,7 @@ import {afterEach,beforeEach,expect,it,vi} from 'vitest'
 import {act,cleanup,fireEvent,render,screen} from '@testing-library/react'
 import {AcquisitionModal} from './AcquisitionModal'
 import {EMPTY_CELLAR_DATA,type CellarData} from './lib/cellar-data'
-import {WINE_LOOKUP_DELAY} from './WineInfoLookup'
+import {WINE_LOOKUP_DELAY,WineInfoLookup,type WineInfoMatch} from './WineInfoLookup'
 const api=vi.hoisted(()=>({rpc:vi.fn(),invoke:vi.fn()}))
 vi.mock('./lib/supabase',()=>({supabase:{rpc:api.rpc,functions:{invoke:api.invoke}}}))
 const data={...EMPTY_CELLAR_DATA,wineries:[{id:'w',name:'Forge'},{id:'other',name:'Other Winery'}],locations:[{id:'rack',name:'Rack',isActive:true}]} as CellarData
@@ -44,4 +44,31 @@ it('cancels scheduled lookup on leaving and supports explicit non-vintage identi
 })
 it('looks up selected existing wines in Add Bottles through the same preview engine',async()=>{
  mount({action:'record-purchase',data:{...data,wines:[{id:'wine',wineryId:'w',name:'Riesling',vintage:2023,nonVintage:false}]}});change('Wine name','Ries');fireEvent.click(screen.getByRole('button',{name:'Use Riesling · 2023'}));await tick();expect(api.invoke.mock.calls[0][1].body.action).toBe('preview_wine');expect(screen.getByText('Wine info found ✓')).toBeTruthy()
+})
+it('renders the actual structured conflict response without crashing manual entry',async()=>{
+ const value=response();Object.assign(value.data.attempt,{conflict_data:{conflicts:[{field:'vintage',existing:'2023',online:'2022',reason:'Producer lists another vintage'}]}});api.invoke.mockResolvedValue(value);
+ mount();change('Wine name','Riesling');change('Vintage','2023');change('Quantity','3');await tick();
+ expect(screen.getByText(/Producer lists another vintage/)).toBeTruthy();expect(screen.getByText('Wine info needs review')).toBeTruthy();expect((screen.getByLabelText('Quantity') as HTMLInputElement).value).toBe('3');
+ fireEvent.submit(document.querySelector('form')!);await flush();expect(complete).toHaveBeenCalledOnce();expect(api.rpc).toHaveBeenCalledOnce()
+})
+it.each([
+ {attempt:{id:'a',status:'ready_for_review',confidence:'high',match_type:'exact',proposed_data:{},match_explanation:{bad:'object'}}},
+ {attempt:{id:'a',status:'ready_for_review',confidence:'high',match_type:'exact',proposed_data:{category:{bad:'object'}}}},
+ {attempt:{id:'a',status:'ready_for_review',confidence:'high',match_type:'exact',proposed_data:{category:'White'},conflict_data:{conflicts:{bad:true}}}},
+ {attempt:{id:'a',status:'ready_for_review',confidence:'high',match_type:'exact',proposed_data:{category:'White'}},sources:[null]},
+ {attempt:null},null
+])('unexpected responses leave entered fields and Save usable',async(value)=>{
+ api.invoke.mockResolvedValue({data:value,error:null});mount();change('Wine name','My Wine');change('Vintage','2023');change('Quantity','4');await tick();expect(screen.getByText(/Wine info is unavailable/)).toBeTruthy();expect((screen.getByLabelText('Wine name') as HTMLInputElement).value).toBe('My Wine');fireEvent.submit(document.querySelector('form')!);await flush();expect(complete).toHaveBeenCalledOnce();expect(api.rpc.mock.calls[0][1].p_lines[0]).toMatchObject({quantity:4,enrichment_attempt_id:null})
+})
+it('times out a hung lookup, aborts it, ignores late results, and permits manual retry',async()=>{
+ let resolve!:(value:ReturnType<typeof response>)=>void;api.invoke.mockImplementationOnce(()=>new Promise(r=>{resolve=r}));mount();change('Wine name','Slow Wine');change('Vintage','2023');await tick();await tick(30000);expect(api.invoke.mock.calls[0][1].signal.aborted).toBe(true);expect(screen.getByText(/Wine info is unavailable/)).toBeTruthy();await tick(60000);expect(api.invoke).toHaveBeenCalledOnce();await act(async()=>resolve(response('late')));expect(screen.queryByText('late')).toBeNull();fireEvent.click(screen.getByRole('button',{name:'Find Wine Info'}));await flush();expect(api.invoke).toHaveBeenCalledTimes(2);expect(screen.getByText('Wine info found ✓')).toBeTruthy()
+})
+it('lookup failure during an uncertain Save preserves the original retry receipt and completes once',async()=>{
+ let resolve!:(value:unknown)=>void;api.invoke.mockImplementationOnce(()=>new Promise(r=>{resolve=r}));api.rpc.mockResolvedValueOnce({error:{message:'Network connection lost'}});mount();change('Wine name','Retry Wine');change('Vintage','2023');await tick();fireEvent.submit(document.querySelector('form')!);await flush();const original=api.rpc.mock.calls[0][1];await act(async()=>resolve({data:{attempt:{bad:true}},error:null}));fireEvent.click(screen.getByRole('button',{name:'Retry Save'}));await flush();expect(api.rpc.mock.calls[1][1]).toEqual(original);expect(complete).toHaveBeenCalledOnce();fireEvent.submit(document.querySelector('form')!);expect(api.rpc).toHaveBeenCalledTimes(2)
+})
+
+it('contains an unexpected lookup rendering error without losing its surrounding form',async()=>{
+ const error=vi.spyOn(console,'error').mockImplementation(()=>{});
+ const cache=new Map([['identity',Promise.resolve({id:'a',status:'ready_for_review',confidence:'high',match_type:'exact',match_explanation:{bad:true},proposed_data:{category:'White'},conflict_data:{conflicts:[]},sources:[]} as unknown as WineInfoMatch)]]);
+ try{render(<form><input aria-label="Manual wine" defaultValue="Keep my wine"/><WineInfoLookup householdId="h" wineryName="Forge" name="Wine" vintage="2023" nonVintage={false} cache={cache} cacheKey="identity" disabled={false} accepted={false} onUse={()=>{}}/><button>Save manually</button></form>);await tick();expect(screen.getByText(/You can still save this wine/)).toBeTruthy();expect((screen.getByLabelText('Manual wine') as HTMLInputElement).value).toBe('Keep my wine');expect(screen.getByRole('button',{name:'Save manually'})).toBeTruthy();fireEvent.click(screen.getByRole('button',{name:'Find Wine Info'}));await tick();expect(screen.getByText('Wine info found ✓')).toBeTruthy()}finally{error.mockRestore()}
 })
