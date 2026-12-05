@@ -1,13 +1,15 @@
-import {useCallback,useEffect,useRef,useState} from 'react'
+import {Component,useCallback,useEffect,useRef,useState,type ReactNode} from 'react'
 import {supabase} from './lib/supabase'
+import {readWineInfoResponse,type WineInfoMatch} from './lib/wine-info-response'
+export type {WineInfoMatch} from './lib/wine-info-response'
 
-export type WineInfoMatch={conflict_data?:{conflicts?:string[]};sources?:{source_name:string;source_url:string}[];id:string;status:string;confidence:string;match_type:string;match_explanation:string;proposed_data:Record<string,unknown>}
 export type WineInfoCache=Map<string,Promise<WineInfoMatch>>
 export const WINE_LOOKUP_DELAY=1000
+export const WINE_LOOKUP_TIMEOUT=30000
 
 // The parent keys this component by identity. A late response can only update
 // its original, mounted identity; the cache also coalesces identical wine lines.
-export function WineInfoLookup({householdId,wineryName,name,vintage,nonVintage,cache,cacheKey,disabled,accepted,onUse}: {
+function WineInfoLookupContent({householdId,wineryName,name,vintage,nonVintage,cache,cacheKey,disabled,accepted,onUse}: {
  householdId:string;wineryName:string;name:string;vintage:string;nonVintage:boolean;cache:WineInfoCache;cacheKey:string;disabled:boolean;accepted:boolean;onUse:(match:WineInfoMatch)=>void
 }){
  const [match,setMatch]=useState<WineInfoMatch>(),[loading,setLoading]=useState(false),[failed,setFailed]=useState(false)
@@ -17,14 +19,17 @@ export function WineInfoLookup({householdId,wineryName,name,vintage,nonVintage,c
  useEffect(()=>{mounted.current=true;return()=>{mounted.current=false}},[])
  const lookup=useCallback(async()=>{
   if(!supabase||inFlight.current)return
-  inFlight.current=true;setLoading(true);setFailed(false)
+  inFlight.current=true;setLoading(true);setFailed(false);setMatch(undefined)
   let request=cache.get(cacheKey)
   if(!request){
-   request=(async()=>{
-    const response=await supabase!.functions.invoke('enrich-record',{body:{action:'preview_wine',householdId,draft:{name:name.trim(),winery_name:wineryName.trim(),vintage:nonVintage||!vintage?null:Number(vintage),non_vintage:nonVintage}}})
-    if(response.error||!response.data?.attempt)throw response.error??new Error('No wine information returned')
-    return {...response.data.attempt,sources:response.data.sources} as WineInfoMatch
-   })()
+   const controller=new AbortController()
+   let timer:ReturnType<typeof setTimeout>
+   const timeout=new Promise<never>((_,reject)=>{timer=setTimeout(()=>{controller.abort();reject(new Error('Wine lookup timed out'))},WINE_LOOKUP_TIMEOUT)})
+   request=Promise.race([(async()=>{
+    const response=await supabase!.functions.invoke('enrich-record',{signal:controller.signal,body:{action:'preview_wine',householdId,draft:{name:name.trim(),winery_name:wineryName.trim(),vintage:nonVintage||!vintage?null:Number(vintage),non_vintage:nonVintage}}})
+    if(response.error)throw response.error
+    return readWineInfoResponse(response.data)
+   })(),timeout]).finally(()=>clearTimeout(timer))
    cache.set(cacheKey,request)
   }
   try{const result=await request;if(mounted.current)setMatch(result)}
@@ -57,4 +62,15 @@ export function WineInfoLookup({householdId,wineryName,name,vintage,nonVintage,c
    <small>Only saved with your wine after you choose Use Info. Our personal fields stay separate.</small>
   </div>}
  </div>
+}
+
+// A lookup rendering defect must never unmount the surrounding acquisition form.
+class LookupBoundary extends Component<{children:ReactNode;disabled:boolean;onRetry:()=>void},{failed:boolean}>{
+ state={failed:false}
+ static getDerivedStateFromError(){return {failed:true}}
+ render(){return this.state.failed?<div className="wine-info-lookup"><small>Wine info is unavailable right now. You can still save this wine.</small><button type="button" className="secondary-button full-button" disabled={this.props.disabled} onClick={this.props.onRetry}>Find Wine Info</button></div>:this.props.children}
+}
+export function WineInfoLookup(props:Parameters<typeof WineInfoLookupContent>[0]){
+ const [retry,setRetry]=useState(0)
+ return <LookupBoundary key={retry} disabled={props.disabled} onRetry={()=>{props.cache.delete(props.cacheKey);setRetry(n=>n+1)}}><WineInfoLookupContent {...props}/></LookupBoundary>
 }
