@@ -779,3 +779,10 @@ button:not(:disabled):active { transform: translateY(1px); }
 .more-group .more-list { box-shadow: none; }
 .more-group .more-list button { min-height: 56px; padding-block: 11px; }
 .more-group .more-list small { font-size: 12px; }
+
+/* Keep bottle pricing with inventory, without a separate card or primary action. */
+.bottle-prices { margin-top: 6px; }
+.bottle-price-row { display: flex; align-items: center; flex-wrap: wrap; gap: 0 12px; }
+.bottle-price-row > p { flex-basis: 100%; margin: 8px 0 0; color: var(--muted); }
+.bottle-price-row > .workflow-form { flex-basis: 100%; min-width: 0; }
+.bottle-price-row .form-actions { position: static; margin: 0; padding: 8px 0 0; }
